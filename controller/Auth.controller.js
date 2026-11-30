@@ -143,11 +143,13 @@ const deviceOf = (ua = "") => {
 };
 
 // Never blocks or fails a login
-const recordLogin = (req, user) =>
-  LoginLog.create({
+const recordLogin = (req, user) => {
+  req.authUser = { id: String(user._id), role: user.role }; // lets the activity log attribute this request
+  return LoginLog.create({
     user: user._id, name: user.name, email: user.email, role: user.role,
     ip: req.ip || "", device: deviceOf(req.headers["user-agent"]),
   }).catch((e) => console.error("Login log failed:", e.message));
+};
 
 const setAuthCookie = (res, user) => {
   const token = jwt.sign(

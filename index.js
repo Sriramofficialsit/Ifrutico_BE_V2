@@ -23,6 +23,8 @@ const billingConfig = require("./controller/BillingConfig.controller");
 const coupons = require("./controller/Coupon.controller");
 const campaigns = require("./controller/Campaign.controller");
 const records = require("./controller/Records.controller");
+const security = require("./controller/Security.controller");
+const { ipBlocker, activityLogger } = require("./middleware/security.middleware");
 
 const morgan = require("morgan");
 const path = require("path");
@@ -31,6 +33,9 @@ const app = express();
 // Behind nginx: without this every client shares the proxy's IP, so the per-IP
 // rate limiters (5 logins / 15 min) would lock out ALL users after 5 failures.
 app.set("trust proxy", 1);
+
+// Blocked IPs are refused before anything else runs (Security Center → Blocklist)
+app.use(ipBlocker);
 
 app.use(helmet());
 app.disable("x-powered-by");
@@ -60,6 +65,9 @@ app.use(cors({
 app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 app.use(cookieParser());
+// Records every API request for the Security Center. Must run before mongoSanitize so injection
+// payloads are seen before they are stripped, and before the rate limiter so 429s are captured.
+app.use(activityLogger);
 app.use(mongoSanitize()); // Prevent NoSQL injection (Moved after body parsers)
 
 // Logging
@@ -106,6 +114,7 @@ app.use("/billing-config", billingConfig);
 app.use("/coupons", coupons);
 app.use("/campaigns", campaigns);
 app.use("/records", records);
+app.use("/security", security);
 
 app.get("/", (req, res) => {
   res.json({ message: "Server Working!!", success: true });
