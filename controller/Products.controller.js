@@ -294,6 +294,35 @@ product.get("/fetch", verifyToken, async (req, res) => {
   }
 });
 
+// Admin: add newly received stock to central stock. $inc keeps it atomic, so sales made at the
+// same moment are never overwritten (unlike setting an absolute stock through /update).
+const restockSchema = Joi.object({
+  sku: Joi.string().trim().max(30).required(),
+  quantity: Joi.number().min(0.001).precision(3).required(), // in stock units (g / ml / pcs ...)
+});
+product.post("/restock", verifyToken, authorizeRoles("admin"), async (req, res) => {
+  try {
+    const { error, value } = restockSchema.validate(req.body, { abortEarly: false });
+    if (error) {
+      return res.status(400).json({ success: false, message: error.details.map((e) => e.message) });
+    }
+    const sku = value.sku.toUpperCase();
+    const prod = await Product.findOne({ sku }).select("unit").lean();
+    if (!prod) return res.status(404).json({ success: false, message: "Product not found" });
+    const unitStockErr = stockError(prod.unit || "pcs", value.quantity);
+    if (unitStockErr) return res.status(400).json({ success: false, message: [unitStockErr] });
+
+    const updated = await Product.findOneAndUpdate(
+      { _id: prod._id },
+      [{ $set: { stock: { $round: [{ $add: [{ $ifNull: ["$stock", 0] }, value.quantity] }, 6] } } }],
+      { returnDocument: "after", updatePipeline: true }
+    ).lean();
+    return res.status(200).json({ success: true, message: "Stock added", data: withStatus(updated) });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Internal Server Error" });
+  }
+});
+
 // Admin: move stock between central and a branch. Each step is an atomic guarded update.
 product.post("/transfer", verifyToken, authorizeRoles("admin"), async (req, res) => {
   try {
