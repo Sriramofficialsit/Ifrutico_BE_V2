@@ -9,9 +9,7 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "nodemon index.js",
-    "start:prod": "node index.js",
-    "accounts:list": "node scripts/list-accounts.js",
-    "admin:replace": "node scripts/replace-admin.js"
+    "start:prod": "node index.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
