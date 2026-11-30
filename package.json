@@ -9,7 +9,8 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "nodemon index.js",
-    "start:prod": "node index.js"
+    "start:prod": "node index.js",
+    "seed:admin": "node scripts/seed-admin.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
