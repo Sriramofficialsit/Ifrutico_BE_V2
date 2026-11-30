@@ -80,7 +80,7 @@ router.get("/overview", async (req, res) => {
   try {
     const hours = hoursOf(req);
     const since = sinceOf(req);
-    const bucket = hours <= 24 ? { unit: "hour", binSize: 1 } : hours <= 168 ? { unit: "hour", binSize: 6 } : { unit: "day", binSize: 1 };
+    const bucket = hours <= 1 ? { unit: "minute", binSize: 5 } : hours <= 24 ? { unit: "hour", binSize: 1 } : hours <= 168 ? { unit: "hour", binSize: 6 } : { unit: "day", binSize: 1 };
 
     const [facet] = await ActivityLog.aggregate([
       { $match: { createdAt: { $gte: since } } },
@@ -114,6 +114,7 @@ router.get("/overview", async (req, res) => {
       success: true,
       data: {
         hours,
+        bucketMinutes: hours <= 1 ? 5 : hours <= 24 ? 60 : hours <= 168 ? 360 : 1440,
         posture: { score: worst, level: levelOf(worst) },
         totals: {
           requests: t.requests,
