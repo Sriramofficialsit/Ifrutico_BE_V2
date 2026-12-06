@@ -466,4 +466,4 @@ const sendInvoiceEmail = async (billData, customerEmail, settings) => {
   }
 };
 
-module.exports = { sendInvoiceEmail, buildInvoicePdf, buildInvoiceEmail };
+module.exports = { sendInvoiceEmail, buildInvoicePdf, buildInvoiceEmail, lineText };

@@ -24,6 +24,7 @@ const coupons = require("./controller/Coupon.controller");
 const campaigns = require("./controller/Campaign.controller");
 const records = require("./controller/Records.controller");
 const security = require("./controller/Security.controller");
+const cards = require("./controller/Card.controller");
 const { ipBlocker, activityLogger } = require("./middleware/security.middleware");
 
 const morgan = require("morgan");
@@ -115,6 +116,7 @@ app.use("/coupons", coupons);
 app.use("/campaigns", campaigns);
 app.use("/records", records);
 app.use("/security", security);
+app.use("/cards", cards);
 
 app.get("/", (req, res) => {
   res.json({ message: "Server Working!!", success: true });
