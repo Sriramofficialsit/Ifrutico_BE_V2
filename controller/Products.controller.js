@@ -57,6 +57,8 @@ const handleUpload = (req, res, next) => {
 };
 
 const { UNITS } = require("../utils/billUnits");
+const { hasStock, takeStock, addStock, takenFrom } = require("../utils/stockOps");
+const PIPE = { updatePipeline: true };
 
 // Countable items can't be fractional; weights/volumes can (up to 3 decimals, e.g. 0.250 kg)
 const stockError = (unit, stock) =>
@@ -122,7 +124,8 @@ const fetchSchema = Joi.object({
 const transferSchema = Joi.object({
   sku: Joi.string().trim().max(30).required(),
   branchId: Joi.string().length(24).required(),
-  quantity: Joi.number().min(0.001).precision(3).required(),
+  // Up to 6 decimals: "move all" sends the exact stock left after converted sales (e.g. 9.047619 L)
+  quantity: Joi.number().min(0.000001).precision(6).required(),
   // to_branch: central -> branch, to_central: branch -> central (return)
   direction: Joi.string().valid("to_branch", "to_central").default("to_branch"),
 });
@@ -135,6 +138,9 @@ const updateProductSchema = Joi.object({
   unit: Joi.string().valid(...UNITS),
   gstIncluded: Joi.boolean(),
   stock: Joi.number().min(0).precision(3),
+  // Central stock the edit form was opened with (exact, no rounding). When given with `stock`, the save only
+  // applies if stock is still that value, so a sale made while the form was open is never overwritten.
+  stockWas: Joi.number().min(0),
   pieceGrams: pieceGramsField,
   gramsPerLitre: gramsPerLitreField,
   packWeight: packWeightField,
@@ -341,26 +347,21 @@ product.post("/transfer", verifyToken, authorizeRoles("admin"), async (req, res)
     const unitStockErr = stockError(prod.unit || "pcs", quantity);
     if (unitStockErr) return res.status(400).json({ success: false, message: [unitStockErr] });
 
+    // Guarded, rounded moves (utils/stockOps): the whole remainder moves when only dust would be left behind
     if (direction === "to_branch") {
-      const from = await Product.findOneAndUpdate({ _id: prod._id, stock: { $gte: quantity } }, { $inc: { stock: -quantity } });
+      const from = await Product.findOneAndUpdate({ _id: prod._id, ...hasStock(quantity) }, takeStock(quantity), PIPE);
       if (!from) return res.status(400).json({ success: false, message: "Not enough central stock" });
+      const moved = takenFrom(from.stock, quantity);
       try {
-        await BranchStock.findOneAndUpdate(
-          { product: prod._id, branch: branchId },
-          { $inc: { stock: quantity } },
-          { upsert: true, setDefaultsOnInsert: true }
-        );
+        await BranchStock.findOneAndUpdate({ product: prod._id, branch: branchId }, addStock(moved), { upsert: true, ...PIPE });
       } catch (e) {
-        await Product.updateOne({ _id: prod._id }, { $inc: { stock: quantity } });
+        await Product.updateOne({ _id: prod._id }, addStock(moved), PIPE);
         throw e;
       }
     } else {
-      const from = await BranchStock.findOneAndUpdate(
-        { product: prod._id, branch: branchId, stock: { $gte: quantity } },
-        { $inc: { stock: -quantity } }
-      );
+      const from = await BranchStock.findOneAndUpdate({ product: prod._id, branch: branchId, ...hasStock(quantity) }, takeStock(quantity), PIPE);
       if (!from) return res.status(400).json({ success: false, message: `${branch.name} doesn't have that much stock` });
-      await Product.updateOne({ _id: prod._id }, { $inc: { stock: quantity } });
+      await Product.updateOne({ _id: prod._id }, addStock(takenFrom(from.stock, quantity)), PIPE);
     }
 
     return res.status(200).json({ success: true, message: "Stock transferred" });
@@ -374,7 +375,7 @@ const bulkTransferSchema = Joi.object({
   branchId: Joi.string().length(24).required(),
   direction: Joi.string().valid("to_branch", "to_central").default("to_branch"),
   items: Joi.array()
-    .items(Joi.object({ sku: Joi.string().trim().max(30).required(), quantity: Joi.number().min(0.001).precision(3).required() }))
+    .items(Joi.object({ sku: Joi.string().trim().max(30).required(), quantity: Joi.number().min(0.000001).precision(6).required() }))
     .min(1).max(200).required(),
 });
 
@@ -386,11 +387,11 @@ product.post("/transfer-bulk", verifyToken, authorizeRoles("admin"), async (req,
     for (const a of applied.reverse()) {
       try {
         if (direction === "to_branch") {
-          await Product.updateOne({ _id: a.productId }, { $inc: { stock: a.quantity } });
-          await BranchStock.updateOne({ product: a.productId, branch: branchId }, { $inc: { stock: -a.quantity } });
+          await Product.updateOne({ _id: a.productId }, addStock(a.quantity), PIPE);
+          await BranchStock.updateOne({ product: a.productId, branch: branchId }, takeStock(a.quantity), PIPE);
         } else {
-          await BranchStock.updateOne({ product: a.productId, branch: branchId }, { $inc: { stock: a.quantity } });
-          await Product.updateOne({ _id: a.productId }, { $inc: { stock: -a.quantity } });
+          await BranchStock.updateOne({ product: a.productId, branch: branchId }, addStock(a.quantity), PIPE);
+          await Product.updateOne({ _id: a.productId }, takeStock(a.quantity), PIPE);
         }
       } catch (e) {
         console.error("Bulk transfer rollback failed:", e);
@@ -410,7 +411,7 @@ product.post("/transfer-bulk", verifyToken, authorizeRoles("admin"), async (req,
     const wanted = new Map();
     value.items.forEach((i) => {
       const sku = i.sku.toUpperCase();
-      wanted.set(sku, Math.round(((wanted.get(sku) || 0) + i.quantity) * 1000) / 1000);
+      wanted.set(sku, Math.round(((wanted.get(sku) || 0) + i.quantity) * 1e6) / 1e6);
     });
 
     const prods = await Product.find({ sku: { $in: [...wanted.keys()] } }).select("sku itemName unit").lean();
@@ -423,21 +424,24 @@ product.post("/transfer-bulk", verifyToken, authorizeRoles("admin"), async (req,
       const unitErr = stockError(prod.unit || "pcs", quantity);
       if (unitErr) { await undo(); return res.status(400).json({ success: false, message: `${prod.itemName}: ${unitErr}` }); }
 
+      let moved;
       if (direction === "to_branch") {
-        const from = await Product.findOneAndUpdate({ _id: prod._id, stock: { $gte: quantity } }, { $inc: { stock: -quantity } });
+        const from = await Product.findOneAndUpdate({ _id: prod._id, ...hasStock(quantity) }, takeStock(quantity), PIPE);
         if (!from) { await undo(); return res.status(400).json({ success: false, message: `Not enough central stock for ${prod.itemName}` }); }
+        moved = takenFrom(from.stock, quantity);
         try {
-          await BranchStock.findOneAndUpdate({ product: prod._id, branch: branchId }, { $inc: { stock: quantity } }, { upsert: true, setDefaultsOnInsert: true });
+          await BranchStock.findOneAndUpdate({ product: prod._id, branch: branchId }, addStock(moved), { upsert: true, ...PIPE });
         } catch (e) {
-          await Product.updateOne({ _id: prod._id }, { $inc: { stock: quantity } });
+          await Product.updateOne({ _id: prod._id }, addStock(moved), PIPE);
           throw e;
         }
       } else {
-        const from = await BranchStock.findOneAndUpdate({ product: prod._id, branch: branchId, stock: { $gte: quantity } }, { $inc: { stock: -quantity } });
+        const from = await BranchStock.findOneAndUpdate({ product: prod._id, branch: branchId, ...hasStock(quantity) }, takeStock(quantity), PIPE);
         if (!from) { await undo(); return res.status(400).json({ success: false, message: `${branch.name} doesn't have enough ${prod.itemName}` }); }
-        await Product.updateOne({ _id: prod._id }, { $inc: { stock: quantity } });
+        moved = takenFrom(from.stock, quantity);
+        await Product.updateOne({ _id: prod._id }, addStock(moved), PIPE);
       }
-      applied.push({ productId: prod._id, quantity });
+      applied.push({ productId: prod._id, quantity: moved });
     }
 
     return res.status(200).json({ success: true, message: `${applied.length} product${applied.length === 1 ? "" : "s"} transferred`, count: applied.length });
@@ -506,7 +510,7 @@ product.put(
       }
 
       // Build the $set payload from validated fields
-      const setPayload = { ...value };
+      const { stockWas, ...setPayload } = value;
       const merged = { unit: productDoc.unit || "pcs", packWeight: productDoc.packWeight || 0, packVolume: productDoc.packVolume || 0, packCount: productDoc.packCount || 0, packCountUnit: productDoc.packCountUnit || "pcs", ...value };
       const packErr = packProblem(merged);
       if (packErr) { removeUploaded(req.files); return res.status(400).json({ success: false, message: [packErr] }); }
@@ -520,8 +524,6 @@ product.put(
       }
 
       if (req.files && req.files.length > 0) {
-        // Delete old images from disk before replacing
-        removeImages(productDoc.images);
         setPayload.images = req.files.map(
           (file) => `/uploads/products/${file.filename}`
         );
@@ -529,11 +531,18 @@ product.put(
 
       // Use $set so only the supplied fields are updated — prevents
       // overwriting required subdocuments like `products` on a Bill document.
+      const guard = setPayload.stock !== undefined && stockWas !== undefined ? { stock: stockWas } : {};
       const updatedProduct = await Product.findOneAndUpdate(
-        { sku },
+        { sku, ...guard },
         { $set: setPayload },
         { new: true, runValidators: true }
       );
+      if (!updatedProduct) {
+        if (req.files && req.files.length > 0) removeUploaded(req.files);
+        return res.status(409).json({ success: false, message: "Stock changed (a sale or transfer happened) while you were editing. Close and open the product again." });
+      }
+      // Old images are removed only once the new ones are saved
+      if (req.files && req.files.length > 0) removeImages(productDoc.images);
 
       return res.status(200).json({
         success: true,

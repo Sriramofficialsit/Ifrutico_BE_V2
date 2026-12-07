@@ -93,8 +93,10 @@ const BillSchema = new mongoose.Schema(
             required: true,
             min: 0,
           },
-          // Events & Functions: sold as `boxes` boxes of `boxSize` litres (quantity = their total, in the product's unit)
+          // Events & Functions: sold as `boxes` boxes of `boxSize` litres or kg (`boxUnit`; older bills: litres).
+          // quantity = their total, in the product's unit
           boxSize: { type: Number, min: 0 },
+          boxUnit: { type: String, enum: ["ltr", "kg"] },
           boxes: { type: Number, min: 0 },
           // Sold in a unit other than the stock unit (Retail "2 pcs" of a kg product, Stall pieces): what the customer got.
           // quantity stays in the stock unit and prices the line.

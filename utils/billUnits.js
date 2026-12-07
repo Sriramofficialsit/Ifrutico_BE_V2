@@ -1,4 +1,4 @@
-// One conversion engine for every bill type (Retail in any unit, Events in litres, Stalls in scoops/pieces).
+// One conversion engine for every bill type (Retail in any unit, Events in litres or kg, Stalls in scoops/pieces).
 // Everything converts through grams, using the product's box contents when given (see linksOf):
 //   g / kg      — exact
 //   ml / ltr    — box weight ÷ box volume, else the product's gramsPerLitre, else the global value
