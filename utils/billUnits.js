@@ -69,4 +69,27 @@ const toStock = (qty, sellUnit, product, cfg) => {
   return unit === "pcs" ? Math.ceil(q - 1e-6) : q;
 };
 
-module.exports = { UNITS, r6, linksOf, hasOwnScoop, ownScoopGrams, gramsPer, convert, canConvert, toStock };
+// Events & Functions sell whole boxes of the product's own box (price and stock are per box = priceQty units).
+// The box is shown in litres when its volume is known, else in kg: { size, unit: "ltr" | "kg", perBox }.
+// null when the box can't be described in litres or kg (the product can't be sold at events).
+const r3 = (n) => Math.round(n * 1000) / 1000;
+const eventBox = (product, cfg) => {
+  const perBox = Number(product?.priceQty) > 0 ? Number(product.priceQty) : 1;
+  const unit = product?.unit || "pcs";
+  const V = Number(product?.packVolume) || 0;
+  const W = Number(product?.packWeight) || 0;
+  if (V > 0) return { size: r3(V / 1000), unit: "ltr", perBox };
+  if (W > 0) return { size: r3(W / 1000), unit: "kg", perBox };
+  for (const u of ["ltr", "kg"]) {
+    if ((u === "ltr" && (unit === "ml" || unit === "ltr")) || (u === "kg" && (unit === "g" || unit === "kg"))) {
+      return { size: r3(convert(perBox, unit, u, product, cfg)), unit: u, perBox };
+    }
+  }
+  const l = convert(perBox, unit, "ltr", product, cfg);
+  if (l > 0) return { size: r3(l), unit: "ltr", perBox };
+  return null;
+};
+// Stock taken by `boxes` whole event boxes, in the product's unit
+const eventStock = (boxes, product) => r6(boxes * (Number(product?.priceQty) > 0 ? Number(product.priceQty) : 1));
+
+module.exports = { UNITS, r6, linksOf, hasOwnScoop, ownScoopGrams, gramsPer, convert, canConvert, toStock, eventBox, eventStock };

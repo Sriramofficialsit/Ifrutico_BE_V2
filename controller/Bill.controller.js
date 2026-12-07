@@ -12,7 +12,7 @@ const { DEFAULT_GSTIN } = require("../utils/shop");
 const Customer = require("../models/Customer.model");
 const Salesperson = require("../models/Salesperson.model");
 const BillingConfig = require("../models/BillingConfig.model");
-const { UNITS, toStock, hasOwnScoop, ownScoopGrams } = require("../utils/billUnits");
+const { UNITS, toStock, hasOwnScoop, ownScoopGrams, eventBox, eventStock } = require("../utils/billUnits");
 const { hasStock, takeStock, addStock } = require("../utils/stockOps");
 const Coupon = require("../models/Coupon.model");
 const { couponDiscount, couponProblem } = require("../utils/coupon");
@@ -52,13 +52,12 @@ const validateBill = (data) => {
           // Converted to the stock unit using the product's piece weight / density and the global scoop size.
           sellUnit: Joi.string().valid(...UNITS)
             .when("/billType", { is: "retail", then: Joi.optional(), otherwise: Joi.forbidden() }),
-          // Events & Functions: N boxes of any size, in litres or kg (the configured sizes are only suggestions)
-          boxSize: Joi.number().min(0.1).max(50).precision(2)
-            .when("/billType", { is: "event", then: Joi.required(), otherwise: Joi.forbidden() }),
+          // Events & Functions: a whole number of the product's own boxes (box size comes from the product, e.g. 4 L),
+          // plus the actual total weight handed over (kg, optional, for the record — box weights drift)
           boxes: Joi.number().integer().min(1).max(10000)
             .when("/billType", { is: "event", then: Joi.required(), otherwise: Joi.forbidden() }),
-          boxUnit: Joi.string().valid("ltr", "kg")
-            .when("/billType", { is: "event", then: Joi.optional().default("ltr"), otherwise: Joi.forbidden() }),
+          totalWeight: Joi.number().min(0.001).max(100000).precision(3)
+            .when("/billType", { is: "event", then: Joi.optional(), otherwise: Joi.forbidden() }),
           // Stalls: number of scoops (scoop size is bill-level `scoopGrams`) for scoop/weight/volume products,
           // or number of pieces for products counted in pcs. Which one is required is checked per product below.
           scoops: Joi.number().integer().min(1).max(100000)
@@ -103,8 +102,8 @@ const netGross = (lines) => Number(lines.reduce((s, p) => s + lineNet(p), 0).toF
 const restoreDelta = (qty) => addStock(qty);
 
 // Product fields the unit conversions read; re-checked after the stock update so a mid-bill edit can't skew it
-const LINK_FIELDS = ["pieceGrams", "gramsPerLitre", "packWeight", "packVolume", "packCount", "packCountUnit"];
-const linkVal = (f, v) => (f === "packCountUnit" ? v || "pcs" : Number(v) || 0); // older documents lack these fields
+const LINK_FIELDS = ["priceQty", "pieceGrams", "gramsPerLitre", "packWeight", "packVolume", "packCount", "packCountUnit"];
+const linkVal = (f, v) => (f === "packCountUnit" ? v || "pcs" : f === "priceQty" ? Number(v) || 1 : Number(v) || 0); // older documents lack these fields
 
 const restoreStock = (items, branchId) =>
   items.length
@@ -151,7 +150,13 @@ bill.post("/add", verifyToken, authorizeRoles("admin", "staff"), billLimiter, as
       if (!p) return res.status(400).json({ success: false, message: `Product ${item.productId} not found` });
       let sold, sellUnit;
       if (billType === "event") {
-        sold = item.boxSize * item.boxes; sellUnit = item.boxUnit || "ltr";
+        // Whole boxes straight from stock (stock is counted in boxes of priceQty units): no weight conversion
+        const box = eventBox(p, config);
+        if (!box) return res.status(400).json({ success: false, message: `${p.itemName} can't be billed by the box. Add what one box holds (volume or weight) on the Stock page.` });
+        item.boxSize = box.size; item.boxUnit = box.unit;
+        item.quantity = eventStock(item.boxes, p);
+        if (p.unit === "pcs" && !Number.isInteger(item.quantity)) item.quantity = Math.ceil(item.quantity - 1e-6);
+        continue;
       } else if (billType === "stall") {
         if (!!item.scoops === !!item.pieces) return res.status(400).json({ success: false, message: `${p.itemName}: bill it in either scoops or pieces.` });
         // Scoops come from the product's own box ("4 L box = 50 scoops") when given; otherwise by this bill's scoop size
@@ -164,7 +169,7 @@ bill.post("/add", verifyToken, authorizeRoles("admin", "staff"), billLimiter, as
       }
       item.quantity = toStock(sold, sellUnit, p, config);
       if (item.quantity === null) {
-        const how = billType === "event" ? (sellUnit === "kg" ? "by the kg" : "by the litre") : item.scoops ? "by the scoop" : `in ${sellUnit}`;
+        const how = item.scoops ? "by the scoop" : `in ${sellUnit}`;
         const fix = " Add what one box holds (weight / volume / pcs or scoops) on the Stock page.";
         return res.status(400).json({ success: false, message: `${p.itemName} (stocked in ${p.unit}) can't be billed ${how}.${fix}` });
       }
@@ -224,7 +229,7 @@ bill.post("/add", verifyToken, authorizeRoles("admin", "staff"), billLimiter, as
         quantity: item.quantity,
         unit,
         gstIncluded: !!dbProduct.gstIncluded,
-        ...(billType === "event" ? { boxSize: item.boxSize, boxes: item.boxes, boxUnit: item.boxUnit || "ltr" } : {}),
+        ...(billType === "event" ? { boxSize: item.boxSize, boxes: item.boxes, boxUnit: item.boxUnit, ...(item.totalWeight > 0 ? { totalWeight: item.totalWeight } : {}) } : {}),
         ...(billType === "stall" && item.scoops ? { scoops: item.scoops, scoopGrams: item.scoopGrams } : {}),
         ...(billType === "stall" && item.pieces ? { soldQty: item.pieces, soldUnit: "pcs" } : {}),
         ...(item.soldUnit ? { soldQty: item.soldQty, soldUnit: item.soldUnit } : {}),
@@ -747,7 +752,7 @@ bill.get("/report", verifyToken, authorizeRoles("admin"), async (req, res) => {
           d.toLocaleTimeString("en-IN", { timeZone: IST, hour: "2-digit", minute: "2-digit" }),
           b.invoiceNumber, b.customerName, b.mobileNumber, b.customerEmail || "", b.customerGstNumber || "",
           b.billedBy?.name || "", TYPE_LABEL[b.billType || "retail"], PAY_LABEL[b.paymentMethod] || b.paymentMethod,
-          (b.products || []).map((p) => `${p.itemName} x ${p.boxes ? `${p.boxes} box (${p.boxSize} ${p.boxUnit === "kg" ? "kg" : "L"})` : p.scoops ? `${p.scoops} scoops` : p.soldQty ? `${p.soldQty} ${p.soldUnit}` : `${p.quantity} ${p.unit || "pcs"}`}`).join("; "),
+          (b.products || []).map((p) => `${p.itemName} x ${p.boxes ? `${p.boxes} box (${p.boxSize} ${p.boxUnit === "kg" ? "kg" : "L"})${p.totalWeight ? ` ${p.totalWeight} kg total` : ""}` : p.scoops ? `${p.scoops} scoops` : p.soldQty ? `${p.soldQty} ${p.soldUnit}` : `${p.quantity} ${p.unit || "pcs"}`}`).join("; "),
           num2(itemsTotal), num2(b.itemDiscountAmount), num2(b.discountAmount), b.couponCode || "",
           num2(b.subTotal), num2(b.gstAmount), num2(b.totalAmount),
         ];

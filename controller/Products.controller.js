@@ -304,8 +304,9 @@ product.get("/fetch", verifyToken, async (req, res) => {
 // same moment are never overwritten (unlike setting an absolute stock through /update).
 const restockSchema = Joi.object({
   sku: Joi.string().trim().max(30).required(),
-  quantity: Joi.number().min(0.001).precision(3).required(), // in stock units (g / ml / pcs ...)
-});
+  quantity: Joi.number().min(0.001).precision(3), // in stock units (g / ml / pcs ...)
+  boxes: Joi.number().integer().min(1).max(100000), // whole boxes; each adds priceQty units (box weight may drift)
+}).xor("quantity", "boxes");
 product.post("/restock", verifyToken, authorizeRoles("admin"), async (req, res) => {
   try {
     const { error, value } = restockSchema.validate(req.body, { abortEarly: false });
@@ -313,8 +314,9 @@ product.post("/restock", verifyToken, authorizeRoles("admin"), async (req, res) 
       return res.status(400).json({ success: false, message: error.details.map((e) => e.message) });
     }
     const sku = value.sku.toUpperCase();
-    const prod = await Product.findOne({ sku }).select("unit").lean();
+    const prod = await Product.findOne({ sku }).select("unit priceQty").lean();
     if (!prod) return res.status(404).json({ success: false, message: "Product not found" });
+    if (value.boxes != null) value.quantity = Math.round(value.boxes * (Number(prod.priceQty) > 0 ? Number(prod.priceQty) : 1) * 1e6) / 1e6;
     const unitStockErr = stockError(prod.unit || "pcs", value.quantity);
     if (unitStockErr) return res.status(400).json({ success: false, message: [unitStockErr] });
 
