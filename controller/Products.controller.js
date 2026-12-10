@@ -57,7 +57,7 @@ const handleUpload = (req, res, next) => {
 };
 
 const { UNITS } = require("../utils/billUnits");
-const { hasStock, takeStock, addStock, takenFrom } = require("../utils/stockOps");
+const { DUST, hasStock, takeStock, addStock, takenFrom } = require("../utils/stockOps");
 const PIPE = { updatePipeline: true };
 
 // Countable items can't be fractional; weights/volumes can (up to 3 decimals, e.g. 0.250 kg)
@@ -305,8 +305,20 @@ product.get("/fetch", verifyToken, async (req, res) => {
 const restockSchema = Joi.object({
   sku: Joi.string().trim().max(30).required(),
   quantity: Joi.number().min(0.001).precision(3), // in stock units (g / ml / pcs ...)
-  boxes: Joi.number().integer().min(1).max(100000), // whole boxes; each adds priceQty units (box weight may drift)
+  boxes: Joi.number().integer().min(1).max(100000), // whole boxes; each adds one box (priceQty units)
+  // Optional: weight of one box received (g). If it is more than today's box, the box size is raised to it;
+  // lighter boxes keep today's size (the stock is always counted at the larger of the two).
+  boxWeight: Joi.number().min(0).max(10000000).precision(3),
 }).xor("quantity", "boxes");
+const WEIGHT_PER_G = { g: 1, kg: 1000 };
+// Whole boxes in `stockExpr` units of `perBox`: rounded, and a part box left counts as 1 (KEEP IN SYNC with FE wholePacks)
+const wholeBoxes = (stockExpr, perBox) => ({
+  $cond: [
+    { $gt: [stockExpr, DUST] },
+    { $max: [1, { $floor: { $add: [{ $divide: [stockExpr, perBox] }, 0.5] } }] },
+    0,
+  ],
+});
 product.post("/restock", verifyToken, authorizeRoles("admin"), async (req, res) => {
   try {
     const { error, value } = restockSchema.validate(req.body, { abortEarly: false });
@@ -314,10 +326,32 @@ product.post("/restock", verifyToken, authorizeRoles("admin"), async (req, res) 
       return res.status(400).json({ success: false, message: error.details.map((e) => e.message) });
     }
     const sku = value.sku.toUpperCase();
-    const prod = await Product.findOne({ sku }).select("unit priceQty").lean();
+    const prod = await Product.findOne({ sku }).select("unit priceQty packWeight").lean();
     if (!prod) return res.status(404).json({ success: false, message: "Product not found" });
-    if (value.boxes != null) value.quantity = Math.round(value.boxes * (Number(prod.priceQty) > 0 ? Number(prod.priceQty) : 1) * 1e6) / 1e6;
-    const unitStockErr = stockError(prod.unit || "pcs", value.quantity);
+    const unit = prod.unit || "pcs";
+    const oldPer = Number(prod.priceQty) > 0 ? Number(prod.priceQty) : 1;
+
+    if (value.boxes != null && oldPer !== 1) {
+      // Boxed product: stock becomes a whole number of boxes, counted at the larger of today's box and the new one.
+      // e.g. 10 × 1.95 kg in stock + 10 boxes of 1.85 kg -> 20 × 1.95 kg.
+      const set = {};
+      let per = oldPer;
+      const perG = WEIGHT_PER_G[unit];
+      if (perG && value.boxWeight > 0) {
+        const newPer = Math.round((value.boxWeight / perG) * 1000) / 1000;
+        if (newPer > oldPer) { per = newPer; set.priceQty = newPer; set.packWeight = Math.round(value.boxWeight * 1000) / 1000; }
+      }
+      const updated = await Product.findOneAndUpdate(
+        { _id: prod._id, priceQty: prod.priceQty },
+        [{ $set: { ...set, stock: { $round: [{ $multiply: [{ $add: [wholeBoxes({ $ifNull: ["$stock", 0] }, oldPer), value.boxes] }, per] }, 6] } } }],
+        { returnDocument: "after", updatePipeline: true }
+      ).lean();
+      if (!updated) return res.status(409).json({ success: false, message: "The product was changed meanwhile. Please try again." });
+      return res.status(200).json({ success: true, message: "Stock added", data: withStatus(updated) });
+    }
+
+    if (value.boxes != null) value.quantity = value.boxes * oldPer;
+    const unitStockErr = stockError(unit, value.quantity);
     if (unitStockErr) return res.status(400).json({ success: false, message: [unitStockErr] });
 
     const updated = await Product.findOneAndUpdate(

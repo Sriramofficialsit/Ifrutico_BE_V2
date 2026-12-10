@@ -228,10 +228,13 @@ const buildInvoicePdf = (billData, settings) =>
 
       billData.products.forEach((item, i) => {
         const qr = qtyRate(item);
-        const sub = [qr.note, item.gstIncluded ? "incl. GST" : "", lineDiscText(item)].filter(Boolean).join("  ·  ");
+        const sub = [qr.note, item.gstIncluded ? "incl. GST" : ""].filter(Boolean).join("  ·  ");
+        const disc = Number(item.discountAmount) || 0;
+        const DL = 15; // height of each discount line under the item
         font("Inter-SemiBold", 10, C.ink);
         const nameH = doc.heightOfString(item.itemName, { width: NAME_W });
-        const rowH = Math.max(30, nameH + (sub ? 24 : 14));
+        const baseH = disc > 0 ? nameH + (sub ? 24 : 14) : Math.max(30, nameH + (sub ? 24 : 14));
+        const rowH = baseH + (disc > 0 ? 2 * DL + 4 : 0);
         if (y + rowH > BOTTOM) { newPage(); drawTableHead(); }
         if (i % 2 === 1) doc.rect(L, y - 2, CW, rowH).fill(C.zebra);
         font("Inter", 8.5, C.faint); text(String(i + 1).padStart(2, "0"), X.idx, y + 6);
@@ -240,6 +243,16 @@ const buildInvoicePdf = (billData, settings) =>
         font("Inter", 9.5, C.ink); text(qr.qty, X.qty, y + 6, { width: 70, align: "center" });
         font("Inter", 9.5, C.soft); text(qr.rate, X.rate - 10, y + 6, { width: 100, align: "right" });
         font("Inter-Bold", 10, C.ink); text(money(item.total), X.amt - 80, y + 6, { width: 80, align: "right" });
+        if (disc > 0) {
+          // This item's own discount, right under it: label in the item column, amount in the amount column
+          let dy = y + baseH - 4;
+          doc.moveTo(X.item, dy - 3).lineTo(R - 12, dy - 3).lineWidth(0.3).dash(1.5, { space: 1.5 }).strokeColor(C.line).stroke().undash();
+          font("Inter", 9, C.forest); text(lineDiscLabel(item) === "Discount" ? "Item discount" : `Item discount (${lineDiscLabel(item).replace(" off", "")})`, X.item, dy);
+          font("Inter-SemiBold", 9.5, C.forest); text(`- ${money(disc)}`, X.amt - 100, dy, { width: 100, align: "right" });
+          dy += DL;
+          font("Inter-SemiBold", 9, C.soft); text("Amount after discount", X.item, dy);
+          font("Inter-Bold", 10, C.ink); text(money(Number(item.total) - disc), X.amt - 100, dy, { width: 100, align: "right" });
+        }
         y += rowH;
         doc.moveTo(L, y - 2).lineTo(R, y - 2).lineWidth(0.4).strokeColor(C.line).stroke();
       });
@@ -259,9 +272,10 @@ const buildInvoicePdf = (billData, settings) =>
       const gst = Number(billData.gstAmount) || 0;
       const cgst = Number((gst / 2).toFixed(2));
       const sgst = Number((gst - cgst).toFixed(2));
-      if (anyDisc) row("Items total", money(itemsTotal(billData)));
-      if (itemDisc(billData) > 0) row("Item discounts", `- ${money(itemDisc(billData))}`, C.forest);
-      if (discLabel) row(discLabel, `- ${money(billData.discountAmount)}`, C.forest);
+      // Item discounts are shown under each item, so the total here is the items after their own discounts;
+      // the overall bill discount / coupon comes at the end.
+      if (anyDisc) row(itemDisc(billData) > 0 ? "Items after discounts" : "Items total", money(itemsTotal(billData) - itemDisc(billData)));
+      if (discLabel) row(discLabel === "Discount" ? "Overall discount" : discLabel.replace(/^Discount/, "Overall discount"), `- ${money(billData.discountAmount)}`, C.forest);
       row(anyDisc ? "Taxable value" : "Subtotal", money(billData.subTotal));
       row("CGST @ 2.5%", money(cgst));
       row("SGST @ 2.5%", money(sgst));
