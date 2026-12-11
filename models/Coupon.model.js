@@ -19,6 +19,9 @@ const CouponSchema = new mongoose.Schema(
     usedCount: { type: Number, min: 0, default: 0 },
     // Which billing screens accept it; empty = all
     billTypes: { type: [{ type: String, enum: ["retail", "event", "stall"] }], default: [] },
+    // Branches (staff accounts) the admin has sent this coupon to. Only those branches can apply it;
+    // admin billing (central) can apply any coupon. Empty = central only.
+    branches: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: "SalesPerson" }], default: [] },
     active: { type: Boolean, default: true },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "SalesPerson" },
   },
@@ -26,5 +29,6 @@ const CouponSchema = new mongoose.Schema(
 );
 
 CouponSchema.index({ active: 1, validTo: 1 });
+CouponSchema.index({ branches: 1 });
 
 module.exports = mongoose.model("Coupon", CouponSchema);

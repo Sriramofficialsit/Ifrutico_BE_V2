@@ -12,9 +12,16 @@ const couponDiscount = (coupon, gross) => {
 
 const BILL_TYPE_LABEL = { retail: "Retail", event: "Events & Functions", stall: "Stalls" };
 
+// Can this branch use the coupon? Admin / central billing (branchId null) can use any coupon;
+// a branch only the coupons the admin has sent to it.
+const sentToBranch = (coupon, branchId) =>
+  !branchId || (coupon.branches || []).some((b) => String(b) === String(branchId));
+
 // Everything except per-customer usage (needs a DB count). Returns an error message or null.
-const couponProblem = (coupon, { gross, billType, now = new Date() }) => {
+// `branchId`: the staff account billing (null for admin / central).
+const couponProblem = (coupon, { gross, billType, branchId = null, now = new Date() }) => {
   if (!coupon || !coupon.active) return "This coupon code is not valid.";
+  if (!sentToBranch(coupon, branchId)) return "This coupon is not available at this branch.";
   if (coupon.validFrom && now < coupon.validFrom) return `This coupon starts on ${coupon.validFrom.toLocaleDateString("en-IN")}.`;
   if (coupon.validTo && now > coupon.validTo) return "This coupon has expired.";
   if (coupon.usageLimit > 0 && coupon.usedCount >= coupon.usageLimit) return "This coupon has been fully used.";
@@ -35,4 +42,4 @@ const publicCoupon = (c) => ({
   minBill: c.minBill, validTo: c.validTo, billTypes: c.billTypes, perCustomerLimit: c.perCustomerLimit,
 });
 
-module.exports = { couponDiscount, couponProblem, offerText, publicCoupon };
+module.exports = { couponDiscount, couponProblem, offerText, publicCoupon, sentToBranch };

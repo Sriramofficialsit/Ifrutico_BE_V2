@@ -4,6 +4,7 @@ const mongoose = require("mongoose");
 const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const Coupon = require("../models/Coupon.model");
 const Bill = require("../models/Bill.model");
+const SalesPerson = require("../models/Salesperson.model");
 const { verifyToken } = require("../middleware/auth.middleware");
 const { authorizeRoles } = require("../middleware/role.middleware");
 const { couponDiscount, couponProblem, publicCoupon } = require("../utils/coupon");
@@ -26,23 +27,50 @@ const couponSchema = Joi.object({
   perCustomerLimit: Joi.number().integer().min(0).max(1000).default(1),
   billTypes: Joi.array().items(Joi.string().valid("retail", "event", "stall")).unique().default([]),
   active: Joi.boolean().default(true),
+  // Branches (staff account ids) this coupon is sent to; only they can apply it (admin billing can apply any)
+  branches: Joi.array().items(Joi.string().hex().length(24)).unique().max(500),
 });
+const branchesSchema = Joi.object({
+  branches: Joi.array().items(Joi.string().hex().length(24)).unique().max(500).required(),
+});
+
+// Branch ids must be existing staff accounts (a branch is a staff login)
+const branchIdsProblem = async (ids) => {
+  if (!ids?.length) return null;
+  const n = await SalesPerson.countDocuments({ _id: { $in: ids }, role: "staff" });
+  return n === ids.length ? null : "One of the selected branches no longer exists.";
+};
+
+const stateOf = (c, now = new Date()) =>
+  !c.active ? "paused"
+    : c.validTo && now > c.validTo ? "expired"
+    : c.validFrom && now < c.validFrom ? "scheduled"
+    : c.usageLimit > 0 && c.usedCount >= c.usageLimit ? "used_up"
+    : "live";
 
 const clean = (v) => ({ ...v, validFrom: v.validFrom || null, validTo: v.validTo || null });
 
-// GET /coupons — admin list (newest first) with a status the page can badge
+// GET /coupons — admin list (newest first) with a status the page can badge and the branches it was sent to
 router.get("/", verifyToken, authorizeRoles("admin"), async (req, res) => {
   try {
     const now = new Date();
-    const coupons = await Coupon.find().sort({ createdAt: -1 }).lean();
-    const data = coupons.map((c) => ({
-      ...c,
-      state: !c.active ? "paused"
-        : c.validTo && now > c.validTo ? "expired"
-        : c.validFrom && now < c.validFrom ? "scheduled"
-        : c.usageLimit > 0 && c.usedCount >= c.usageLimit ? "used_up"
-        : "live",
-    }));
+    const coupons = await Coupon.find().sort({ createdAt: -1 }).populate("branches", "name status").lean();
+    const data = coupons.map((c) => ({ ...c, state: stateOf(c, now) }));
+    return res.json({ success: true, data });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// GET /coupons/available — live coupons the signed-in user can apply at billing:
+// a branch (staff) sees the ones sent to it, admin (central billing) sees all
+router.get("/available", verifyToken, authorizeRoles("admin", "staff"), async (req, res) => {
+  try {
+    const now = new Date();
+    const filter = { active: true, $or: [{ validTo: null }, { validTo: { $gte: now } }] };
+    if (req.user.role === "staff") filter.branches = req.user.id;
+    const list = await Coupon.find(filter).sort({ createdAt: -1 }).lean();
+    const data = list.filter((c) => stateOf(c, now) === "live").map((c) => ({ ...publicCoupon(c), description: c.description }));
     return res.json({ success: true, data });
   } catch (e) {
     return res.status(500).json({ success: false, message: "Server error" });
@@ -67,6 +95,8 @@ router.post("/", verifyToken, authorizeRoles("admin"), async (req, res) => {
   const { error, value } = couponSchema.validate(req.body);
   if (error) return res.status(400).json({ success: false, message: error.details[0].message });
   try {
+    const branchErr = await branchIdsProblem(value.branches);
+    if (branchErr) return res.status(400).json({ success: false, message: branchErr });
     const coupon = await Coupon.create({ ...clean(value), createdBy: req.user.id });
     return res.status(201).json({ success: true, message: "Coupon created", data: coupon });
   } catch (e) {
@@ -80,6 +110,8 @@ router.put("/:id", verifyToken, authorizeRoles("admin"), async (req, res) => {
   const { error, value } = couponSchema.validate(req.body);
   if (error) return res.status(400).json({ success: false, message: error.details[0].message });
   try {
+    const branchErr = await branchIdsProblem(value.branches);
+    if (branchErr) return res.status(400).json({ success: false, message: branchErr });
     const coupon = await Coupon.findByIdAndUpdate(req.params.id, { $set: clean(value) }, { new: true, runValidators: true });
     if (!coupon) return res.status(404).json({ success: false, message: "Coupon not found" });
     return res.json({ success: true, message: "Coupon updated", data: coupon });
@@ -95,6 +127,24 @@ router.patch("/:id/active", verifyToken, authorizeRoles("admin"), async (req, re
     const coupon = await Coupon.findByIdAndUpdate(req.params.id, { $set: { active: !!req.body.active } }, { new: true });
     if (!coupon) return res.status(404).json({ success: false, message: "Coupon not found" });
     return res.json({ success: true, message: coupon.active ? "Coupon resumed" : "Coupon paused", data: coupon });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// PATCH /coupons/:id/branches — admin sends the coupon to these branches (replaces the list; [] = central only)
+router.patch("/:id/branches", verifyToken, authorizeRoles("admin"), async (req, res) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Invalid coupon ID" });
+  const { error, value } = branchesSchema.validate(req.body);
+  if (error) return res.status(400).json({ success: false, message: error.details[0].message });
+  try {
+    const branchErr = await branchIdsProblem(value.branches);
+    if (branchErr) return res.status(400).json({ success: false, message: branchErr });
+    const coupon = await Coupon.findByIdAndUpdate(req.params.id, { $set: { branches: value.branches } }, { new: true })
+      .populate("branches", "name status");
+    if (!coupon) return res.status(404).json({ success: false, message: "Coupon not found" });
+    const n = value.branches.length;
+    return res.json({ success: true, message: n ? `Sent to ${n} branch${n === 1 ? "" : "es"}` : "Removed from all branches", data: coupon });
   } catch (e) {
     return res.status(500).json({ success: false, message: "Server error" });
   }
@@ -133,7 +183,8 @@ router.post("/validate", verifyToken, authorizeRoles("admin", "staff"), validate
   if (error) return res.status(400).json({ success: false, message: "Enter a coupon code." });
   try {
     const coupon = await Coupon.findOne({ code: value.code }).lean();
-    const problem = couponProblem(coupon, { gross: value.gross, billType: value.billType });
+    const branchId = req.user.role === "staff" ? req.user.id : null;
+    const problem = couponProblem(coupon, { gross: value.gross, billType: value.billType, branchId });
     if (problem) return res.status(400).json({ success: false, message: problem });
     if (value.mobile && coupon.perCustomerLimit > 0) {
       const used = await Bill.countDocuments({ couponCode: coupon.code, mobileNumber: value.mobile });

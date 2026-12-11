@@ -251,17 +251,17 @@ bill.post("/add", verifyToken, authorizeRoles("admin", "staff"), billLimiter, as
     if (couponCode) {
       const gross = netGross(billProducts);
       const coupon = await Coupon.findOne({ code: couponCode }).lean();
-      let problem = couponProblem(coupon, { gross, billType });
+      let problem = couponProblem(coupon, { gross, billType, branchId });
       if (!problem && coupon.perCustomerLimit > 0) {
         const used = await Bill.countDocuments({ couponCode: coupon.code, mobileNumber });
         if (used >= coupon.perCustomerLimit) problem = "This customer has already used this coupon.";
       }
       if (!problem) {
         claimedCoupon = await Coupon.findOneAndUpdate(
-          { _id: coupon._id, active: true, ...(coupon.usageLimit > 0 ? { usedCount: { $lt: coupon.usageLimit } } : {}) },
+          { _id: coupon._id, active: true, ...(branchId ? { branches: branchId } : {}), ...(coupon.usageLimit > 0 ? { usedCount: { $lt: coupon.usageLimit } } : {}) },
           { $inc: { usedCount: 1 } }
         );
-        if (!claimedCoupon) problem = "This coupon has just been fully used.";
+        if (!claimedCoupon) problem = "This coupon has just been fully used or taken off this branch.";
       }
       if (problem) {
         await restoreStock(decremented, branchId).catch((e) => console.error("Stock rollback failed:", e));

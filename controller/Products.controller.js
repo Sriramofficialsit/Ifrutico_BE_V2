@@ -306,19 +306,11 @@ const restockSchema = Joi.object({
   sku: Joi.string().trim().max(30).required(),
   quantity: Joi.number().min(0.001).precision(3), // in stock units (g / ml / pcs ...)
   boxes: Joi.number().integer().min(1).max(100000), // whole boxes; each adds one box (priceQty units)
-  // Optional: weight of one box received (g). If it is more than today's box, the box size is raised to it;
-  // lighter boxes keep today's size (the stock is always counted at the larger of the two).
+  // Optional: average weight of one box received (g). Stock grows by boxes × this weight and the box size
+  // becomes the average of all boxes held, so the box count and the total weight both stay exact.
   boxWeight: Joi.number().min(0).max(10000000).precision(3),
 }).xor("quantity", "boxes");
 const WEIGHT_PER_G = { g: 1, kg: 1000 };
-// Whole boxes in `stockExpr` units of `perBox`: rounded, and a part box left counts as 1 (KEEP IN SYNC with FE wholePacks)
-const wholeBoxes = (stockExpr, perBox) => ({
-  $cond: [
-    { $gt: [stockExpr, DUST] },
-    { $max: [1, { $floor: { $add: [{ $divide: [stockExpr, perBox] }, 0.5] } }] },
-    0,
-  ],
-});
 product.post("/restock", verifyToken, authorizeRoles("admin"), async (req, res) => {
   try {
     const { error, value } = restockSchema.validate(req.body, { abortEarly: false });
@@ -331,19 +323,21 @@ product.post("/restock", verifyToken, authorizeRoles("admin"), async (req, res) 
     const unit = prod.unit || "pcs";
     const oldPer = Number(prod.priceQty) > 0 ? Number(prod.priceQty) : 1;
 
-    if (value.boxes != null && oldPer !== 1) {
-      // Boxed product: stock becomes a whole number of boxes, counted at the larger of today's box and the new one.
-      // e.g. 10 × 1.95 kg in stock + 10 boxes of 1.85 kg -> 20 × 1.95 kg.
-      const set = {};
-      let per = oldPer;
-      const perG = WEIGHT_PER_G[unit];
-      if (perG && value.boxWeight > 0) {
-        const newPer = Math.round((value.boxWeight / perG) * 1000) / 1000;
-        if (newPer > oldPer) { per = newPer; set.priceQty = newPer; set.packWeight = Math.round(value.boxWeight * 1000) / 1000; }
-      }
+    const perG = WEIGHT_PER_G[unit];
+    if (value.boxes != null && oldPer !== 1 && perG && value.boxWeight > 0) {
+      // Boxed product with the real weight of the boxes received: the stock grows by exactly what arrived, and the
+      // box size becomes the average box, so "boxes × box size" always equals the true total weight.
+      // e.g. 10 × 1.95 kg (19.5 kg) + 10 boxes of 1.85 kg (18.5 kg) -> 38 kg = 20 × 1.9 kg.
+      const added = value.boxes * (value.boxWeight / perG);            // stock units received
+      const boxesBefore = { $divide: [{ $ifNull: ["$stock", 0] }, oldPer] };
       const updated = await Product.findOneAndUpdate(
         { _id: prod._id, priceQty: prod.priceQty },
-        [{ $set: { ...set, stock: { $round: [{ $multiply: [{ $add: [wholeBoxes({ $ifNull: ["$stock", 0] }, oldPer), value.boxes] }, per] }, 6] } } }],
+        [
+          { $set: { stock: { $round: [{ $add: [{ $ifNull: ["$stock", 0] }, added] }, 6] }, _boxes: { $add: [boxesBefore, value.boxes] } } },
+          { $set: { priceQty: { $max: [0.001, { $round: [{ $divide: ["$stock", "$_boxes"] }, 3] }] } } },
+          { $set: { packWeight: { $round: [{ $multiply: ["$priceQty", perG] }, 3] } } },
+          { $unset: "_boxes" },
+        ],
         { returnDocument: "after", updatePipeline: true }
       ).lean();
       if (!updated) return res.status(409).json({ success: false, message: "The product was changed meanwhile. Please try again." });
