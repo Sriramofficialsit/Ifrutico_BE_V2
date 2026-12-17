@@ -33,5 +33,13 @@ const campaignUpload = makeUploader({
   mimes: ["image/jpeg", "image/png"],
 });
 
+// Landing-page branch photos
+const branchUpload = makeUploader({
+  dir: path.join(__dirname, "..", "uploads", "branches"),
+  maxSize: 4 * 1024 * 1024,
+  mimes: ["image/jpeg", "image/png", "image/webp"],
+});
+
 module.exports = productUpload;
+module.exports.branchUpload = branchUpload;
 module.exports.campaignUpload = campaignUpload;
