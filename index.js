@@ -26,6 +26,8 @@ const records = require("./controller/Records.controller");
 const security = require("./controller/Security.controller");
 const cards = require("./controller/Card.controller");
 const locations = require("./controller/StoreLocation.controller");
+const heroSlides = require("./controller/HeroSlide.controller");
+const offers = require("./controller/Offer.controller");
 const { ipBlocker, activityLogger } = require("./middleware/security.middleware");
 
 const morgan = require("morgan");
@@ -64,6 +66,8 @@ app.use(cors({
 }));
 
 // File uploads go through multer; JSON/form bodies are small
+// Razorpay webhook needs the exact raw body to check its signature, so it is mounted before the JSON parser
+app.post("/offers/razorpay/webhook", express.raw({ type: "application/json", limit: "200kb" }), offers.webhook);
 app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 app.use(cookieParser());
@@ -119,6 +123,8 @@ app.use("/records", records);
 app.use("/security", security);
 app.use("/cards", cards);
 app.use("/locations", locations);
+app.use("/hero-slides", heroSlides);
+app.use("/offers", offers);
 
 app.get("/", (req, res) => {
   res.json({ message: "Server Working!!", success: true });

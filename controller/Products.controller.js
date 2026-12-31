@@ -229,6 +229,45 @@ product.post("/add", verifyToken, authorizeRoles("admin"), handleUpload, async (
     }
   }
 );
+// GET /product/public — flavours currently in stock, for the landing page "Available Now" section.
+// Public, so it exposes no prices, SKUs or quantities: only name, category, one image and an
+// availability level. Stock counts the warehouse plus every branch; products sharing a name
+// (e.g. the same flavour in two pack sizes) are merged into one entry.
+product.get("/public", async (req, res) => {
+  try {
+    const rows = await Product.aggregate([
+      { $lookup: { from: BranchStock.collection.name, localField: "_id", foreignField: "product", as: "bs" } },
+      { $set: { total: { $add: [{ $ifNull: ["$stock", 0] }, { $sum: "$bs.stock" }] } } },
+      { $match: { total: { $gt: DUST } } },
+      { $set: { packs: { $divide: ["$total", { $cond: [{ $gt: ["$priceQty", 0] }, "$priceQty", 1] }] } } },
+      { $sort: { updatedAt: -1 } },
+      {
+        $group: {
+          _id: { $toLower: { $trim: { input: "$itemName" } } },
+          name: { $first: "$itemName" },
+          category: { $first: "$category" },
+          images: { $push: { $arrayElemAt: ["$images", 0] } },
+          packs: { $sum: "$packs" },
+          updatedAt: { $max: "$updatedAt" },
+        },
+      },
+      { $sort: { _id: 1 } },
+      { $limit: 200 },
+    ]);
+    const data = rows.map((r) => ({
+      key: r._id,
+      name: r.name.trim(),
+      category: r.category || "",
+      image: r.images.find(Boolean) || "",
+      availability: r.packs <= 5 ? "limited" : "available", // same 5-pack threshold as the dashboard's "low stock"
+    }));
+    res.set("Cache-Control", "public, max-age=60");
+    return res.json({ success: true, data, updatedAt: new Date().toISOString() });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Internal Server Error" });
+  }
+});
+
 // Preset categories plus every custom one already used, for the product form's category picker
 product.get("/categories", verifyToken, async (req, res) => {
   try {
@@ -264,10 +303,33 @@ product.get("/fetch", verifyToken, async (req, res) => {
     if (category) query.category = category;
     if (search) query.$text = { $search: search };
 
-    const [products, total] = await Promise.all([
+    // Summary for the stock page's cards: whole catalogue (ignores search/category), in the stock being viewed.
+    // "low" uses the same rule as withStatus: 5 packs or fewer.
+    const summaryPipeline = [
+      ...(branchId
+        ? [
+            { $lookup: { from: BranchStock.collection.name, let: { pid: "$_id" }, pipeline: [
+              { $match: { $expr: { $and: [{ $eq: ["$product", "$$pid"] }, { $eq: ["$branch", new mongoose.Types.ObjectId(branchId)] }] } } },
+            ], as: "bs" } },
+            { $set: { s: { $ifNull: [{ $first: "$bs.stock" }, 0] } } },
+          ]
+        : [{ $set: { s: { $ifNull: ["$stock", 0] } } }]),
+      { $set: { packs: { $divide: ["$s", { $cond: [{ $gt: ["$priceQty", 0] }, "$priceQty", 1] }] } } },
+      { $group: {
+        _id: null,
+        total: { $sum: 1 },
+        out: { $sum: { $cond: [{ $lte: ["$s", 0] }, 1, 0] } },
+        low: { $sum: { $cond: [{ $and: [{ $gt: ["$s", 0] }, { $lte: ["$packs", 5] }] }, 1, 0] } },
+      } },
+    ];
+
+    const [products, total, summaryRows] = await Promise.all([
       Product.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
       Product.countDocuments(query),
+      Product.aggregate(summaryPipeline),
     ]);
+    const s = summaryRows[0] || { total: 0, out: 0, low: 0 };
+    const summary = { total: s.total, outOfStock: s.out, lowStock: s.low, inStock: s.total - s.out - s.low };
 
     const ids = products.map((p) => p._id);
     const rows = await BranchStock.find({ product: { $in: ids }, ...(isAdmin ? {} : { branch: branchId }) })
@@ -293,6 +355,7 @@ product.get("/fetch", verifyToken, async (req, res) => {
       limit,
       total,
       totalPages: Math.ceil(total / limit),
+      summary,
       data,
     });
   } catch (error) {

@@ -40,6 +40,22 @@ const branchUpload = makeUploader({
   mimes: ["image/jpeg", "image/png", "image/webp"],
 });
 
+// Landing-page hero slides (full-width banners, so allowed a little larger)
+const heroUpload = makeUploader({
+  dir: path.join(__dirname, "..", "uploads", "hero"),
+  maxSize: 6 * 1024 * 1024,
+  mimes: ["image/jpeg", "image/png", "image/webp"],
+});
+
+// Bookable offer banners (also used as the hero slide for the offer)
+const offerUpload = makeUploader({
+  dir: path.join(__dirname, "..", "uploads", "offers"),
+  maxSize: 6 * 1024 * 1024,
+  mimes: ["image/jpeg", "image/png", "image/webp"],
+});
+
 module.exports = productUpload;
+module.exports.offerUpload = offerUpload;
+module.exports.heroUpload = heroUpload;
 module.exports.branchUpload = branchUpload;
 module.exports.campaignUpload = campaignUpload;
